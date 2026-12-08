@@ -320,8 +320,11 @@ def run_demo(args):
         policy_ok = all(has_drop_rule(policy_flows[sw], PRIORITY_POLICY, h6_ip, h7_ip) for sw in SWITCHES)
         checks.add("Task 2", "h6 -> h7 permanent DROP rule in s1-s3 flow tables", policy_ok)
 
-        print("  waiting %ds for the dynamic rules to expire ..." % (IDLE_TIMEOUT + 3), flush=True)
-        time.sleep(IDLE_TIMEOUT + 3)
+        print("  waiting for dynamic rules (idle_timeout=%ds) to expire ..." % IDLE_TIMEOUT, flush=True)
+        time.sleep(IDLE_TIMEOUT + 2)
+        # Linux neighbor discovery may send a unicast ARP probe ~5s after the last ping,
+        # installing a brief arp entry with idle_timeout=5; poll until all dynamic rules expire.
+        wait_until(lambda: forwarding_rules_expired(s.flows_by_switch())[0], IDLE_TIMEOUT + 10, None)
         after_idle = s.flows_by_switch()
         s.save("evidence_flow_tables.txt", "### After idle timeout (%s)\n%s"
                % (time.strftime("%H:%M:%S"), s.all_flows(after_idle)))
