@@ -32,7 +32,8 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from netguardian_config import MONITOR_INTERVAL, OUTPUT_DIR, PRIORITY_TABLE_MISS  # noqa: E402
+from netguardian_config import (MONITOR_INTERVAL, OUTPUT_DIR,  # noqa: E402
+                                PRIORITY_TABLE_MISS, SWITCHES)
 
 FLOW_FIELDS = ["timestamp", "round", "switch", "active_flows", "packet_count",
                "byte_count", "avg_duration_s", "max_duration_s"]
@@ -59,6 +60,10 @@ class CsvLog:
     def write(self, row):
         self._writer.writerow(row)
         self._file.flush()
+
+    def close(self):
+        if not self._file.closed:
+            self._file.close()
 
 
 def switch_name(dpid):
@@ -89,14 +94,16 @@ if app_manager is not None:
         def __init__(self, *args, **kwargs):
             super(NetworkMonitor, self).__init__(*args, **kwargs)
             self.interval = MONITOR_INTERVAL
-            self.datapaths = {}      # dpid -> datapath of every connected switch
-            self.round = 0           # monitoring interval counter
-            self.round_time = None   # time the current round's requests were sent
-            self.flow_entries = {}   # dpid -> flow entries of the latest complete reply
-            self._flow_parts = {}    # dpid -> parts of a multipart flow reply
-            self._port_parts = {}    # dpid -> parts of a multipart port reply
-            self._last_port = {}     # (dpid, port) -> (rx_bytes, tx_bytes) of last round
-            self._listeners = []     # functions called when an interval ends
+            self.datapaths = {}       # dpid -> datapath of every connected switch
+            self.round = 0            # monitoring interval counter
+            self.flow_entries = {}    # dpid -> flow entries of the latest complete reply
+            self._flow_parts = {}     # (dpid, xid) -> parts of a multipart flow reply
+            self._port_parts = {}     # (dpid, xid) -> parts of a multipart port reply
+            self._flow_requests = {}  # (dpid, xid) -> (round_id, round_time)
+            self._port_requests = {}  # (dpid, xid) -> (round_id, round_time)
+            self._pending_rounds = {} # round_id -> round tracking dict
+            self._last_port = {}      # (dpid, port) -> (round_id, rx_bytes, tx_bytes)
+            self._listeners = []      # list of (on_complete, on_start) listener pairs
 
             self.flow_csv = CsvLog(os.path.join(OUTPUT_DIR, "flow_stats.csv"), FLOW_FIELDS)
             self.port_csv = CsvLog(os.path.join(OUTPUT_DIR, "port_stats.csv"), PORT_FIELDS)
@@ -105,18 +112,23 @@ if app_manager is not None:
             self._thread = hub.spawn(self._poll_loop)
 
         # ---- interface used by controller.py ---------------------------------
-        def add_listener(self, callback):
-            """callback(timestamp) is called at the end of every monitoring interval."""
-            self._listeners.append(callback)
+        def add_listener(self, on_complete, on_start=None):
+            """Register round boundary callbacks:
+            on_start(round_id, round_time, round_mono) is called when a round starts;
+            on_complete(round_id, round_time, round_mono, flow_snapshot) is called
+            once that same round's flow statistics replies have arrived."""
+            self._listeners.append((on_complete, on_start))
 
-        def active_flow_count(self):
-            """Active non-table-miss flow entries on all switches (latest replies)."""
-            return sum(1 for entries in self.flow_entries.values()
+        def active_flow_count(self, flow_snapshot=None):
+            """Active non-table-miss flow entries on all switches."""
+            source = self.flow_entries if flow_snapshot is None else flow_snapshot
+            return sum(1 for entries in source.values()
                        for stat in entries if stat.priority != PRIORITY_TABLE_MISS)
 
-        def flow_entries_from(self, src_ip):
-            """Active flow entries whose match has ipv4_src == src_ip (latest replies)."""
-            return sum(1 for entries in self.flow_entries.values()
+        def flow_entries_from(self, src_ip, flow_snapshot=None):
+            """Active flow entries whose match has ipv4_src == src_ip."""
+            source = self.flow_entries if flow_snapshot is None else flow_snapshot
+            return sum(1 for entries in source.values()
                        for stat in entries if stat.match.get("ipv4_src") == src_ip)
 
         # ---- switch bookkeeping ---------------------------------------------
@@ -125,46 +137,107 @@ if app_manager is not None:
             dp = ev.datapath
             if ev.state == MAIN_DISPATCHER and dp.id is not None:
                 self.datapaths[dp.id] = dp
-            elif ev.state == DEAD_DISPATCHER and dp.id in self.datapaths:
+            elif ev.state == DEAD_DISPATCHER and self.datapaths.get(dp.id) is dp:
                 del self.datapaths[dp.id]
+                self.flow_entries.pop(dp.id, None)
+                for key in list(self._last_port):
+                    if key[0] == dp.id:
+                        del self._last_port[key]
 
         # ---- periodic requests ------------------------------------------------
+        def _send_tracked(self, dp, req, table, round_id, round_time):
+            """Assign an XID before sending so (dpid, xid) is registered prior to any reply."""
+            dp.set_xid(req)
+            table[(dp.id, req.xid)] = (round_id, round_time)
+            dp.send_msg(req)
+
+        def _dispatch_round(self, round_id):
+            """Notify listeners with the completed (or timed-out) round's flow stats."""
+            pending = self._pending_rounds.pop(round_id, None)
+            if pending is None:
+                return
+            snapshot = dict(pending["flow_replies"])
+            for on_complete, _on_start in self._listeners:
+                try:
+                    on_complete(round_id, pending["timestamp"], pending["monotonic"], snapshot)
+                except Exception:  # a listener bug must not stop monitoring
+                    self.logger.exception("Monitor: interval listener failed")
+
+        def _prune_stale_requests(self, min_round):
+            pairs = ((self._flow_requests, self._flow_parts),
+                     (self._port_requests, self._port_parts))
+            for mapping, parts in pairs:
+                for key, (rid, _ts) in list(mapping.items()):
+                    if rid < min_round:
+                        mapping.pop(key, None)
+                        parts.pop(key, None)
+
         def _poll_loop(self):
             while True:
                 hub.sleep(self.interval)
                 self.round += 1
-                self.round_time = time.time()
-                for dp in list(self.datapaths.values()):
+                round_id = self.round
+                round_time = time.time()
+                round_mono = time.monotonic()
+
+                # Freeze Packet_In windows at the exact round boundary before querying switches.
+                for _on_complete, on_start in self._listeners:
+                    if on_start is not None:
+                        try:
+                            on_start(round_id, round_time, round_mono)
+                        except Exception:
+                            self.logger.exception("Monitor: round-start listener failed")
+
+                datapaths = list(self.datapaths.values())
+                self._pending_rounds[round_id] = {
+                    "timestamp": round_time,
+                    "monotonic": round_mono,
+                    "expected": {dp.id for dp in datapaths},
+                    "flow_replies": {},
+                }
+                for dp in datapaths:
                     parser = dp.ofproto_parser
-                    dp.send_msg(parser.OFPFlowStatsRequest(dp))
-                    dp.send_msg(parser.OFPPortStatsRequest(dp, 0, dp.ofproto.OFPP_ANY))
-                for callback in self._listeners:
-                    try:
-                        callback(self.round_time)
-                    except Exception:  # a listener bug must not stop monitoring
-                        self.logger.exception("Monitor: interval listener failed")
+                    self._send_tracked(dp, parser.OFPFlowStatsRequest(dp),
+                                       self._flow_requests, round_id, round_time)
+                    self._send_tracked(dp, parser.OFPPortStatsRequest(dp, 0, dp.ofproto.OFPP_ANY),
+                                       self._port_requests, round_id, round_time)
+
+                if not datapaths:
+                    self._dispatch_round(round_id)
+                else:
+                    grace = min(1.0, self.interval * 0.75)
+                    hub.spawn_after(grace, self._dispatch_round, round_id)
+                self._prune_stale_requests(round_id - 5)
 
         # ---- replies -----------------------------------------------------------
-        def _complete_reply(self, msg, buffers):
-            """Collect a (possibly multipart) reply; return all parts once complete."""
-            parts = buffers.setdefault(msg.datapath.id, [])
+        def _complete_reply(self, msg, requests, buffers):
+            """Collect a (possibly multipart) reply keyed by (dpid, xid)."""
+            key = (msg.datapath.id, msg.xid)
+            if key not in requests or self.datapaths.get(msg.datapath.id) is not msg.datapath:
+                return None
+            parts = buffers.setdefault(key, [])
             parts.extend(msg.body)
             if msg.flags & msg.datapath.ofproto.OFPMPF_REPLY_MORE:
                 return None
-            return buffers.pop(msg.datapath.id)
+            round_id, round_time = requests.pop(key)
+            return round_id, round_time, buffers.pop(key)
 
         @set_ev_cls(ofp_event.EventOFPFlowStatsReply, MAIN_DISPATCHER)
         def _flow_stats_reply_handler(self, ev):
-            entries = self._complete_reply(ev.msg, self._flow_parts)
-            if entries is None:
+            sample = self._complete_reply(ev.msg, self._flow_requests, self._flow_parts)
+            if sample is None:
                 return
             dpid = ev.msg.datapath.id
+            round_id, round_time, entries = sample
+            pending = self._pending_rounds.get(round_id)
+            if pending is None:
+                return
             self.flow_entries[dpid] = entries
             active = [s for s in entries if s.priority != PRIORITY_TABLE_MISS]
             durations = [s.duration_sec + s.duration_nsec / 1e9 for s in active]
             self.flow_csv.write({
-                "timestamp": "%.3f" % (self.round_time or time.time()),
-                "round": self.round,
+                "timestamp": "%.3f" % round_time,
+                "round": round_id,
                 "switch": switch_name(dpid),
                 "active_flows": len(active),
                 "packet_count": sum(s.packet_count for s in active),
@@ -172,24 +245,31 @@ if app_manager is not None:
                 "avg_duration_s": "%.3f" % (sum(durations) / len(durations) if durations else 0),
                 "max_duration_s": "%.3f" % (max(durations) if durations else 0),
             })
+            pending["flow_replies"][dpid] = entries
+            if pending["expected"].issubset(pending["flow_replies"]):
+                self._dispatch_round(round_id)
 
         @set_ev_cls(ofp_event.EventOFPPortStatsReply, MAIN_DISPATCHER)
         def _port_stats_reply_handler(self, ev):
-            ports = self._complete_reply(ev.msg, self._port_parts)
-            if ports is None:
+            sample = self._complete_reply(ev.msg, self._port_requests, self._port_parts)
+            if sample is None:
                 return
             dp = ev.msg.datapath
+            round_id, round_time, ports = sample
             for stat in sorted(ports, key=lambda s: s.port_no):
                 if stat.port_no > dp.ofproto.OFPP_MAX:   # skip the internal LOCAL port
                     continue
                 if stat.rx_bytes == COUNTER_UNAVAILABLE:  # e.g. port being removed
                     continue
                 key = (dp.id, stat.port_no)
-                prev_rx, prev_tx = self._last_port.get(key, (stat.rx_bytes, stat.tx_bytes))
-                self._last_port[key] = (stat.rx_bytes, stat.tx_bytes)
+                prev_round, prev_rx, prev_tx = self._last_port.get(
+                    key, (-1, stat.rx_bytes, stat.tx_bytes))
+                if round_id <= prev_round:
+                    continue
+                self._last_port[key] = (round_id, stat.rx_bytes, stat.tx_bytes)
                 self.port_csv.write({
-                    "timestamp": "%.3f" % (self.round_time or time.time()),
-                    "round": self.round,
+                    "timestamp": "%.3f" % round_time,
+                    "round": round_id,
                     "switch": switch_name(dp.id),
                     "port": stat.port_no,
                     "rx_packets": stat.rx_packets,
@@ -213,35 +293,67 @@ def read_csv(path):
         return list(csv.DictReader(f))
 
 
-def active_flow_series(flow_rows, t0):
-    """switch -> (times, active flows); plus 'total' summed over the switches."""
-    series, total = {}, {}
+def active_flow_series(flow_rows, t0, expected_switches=None):
+    """switch -> (times, active flows); plus 'total' summed over complete rounds only."""
+    per_round = {}   # round_id -> {switch: (rel_time, active_flows)}
+    switches_seen = set()
     for row in flow_rows:
+        rnd = int(row["round"])
+        sw = row["switch"]
         t = float(row["timestamp"]) - t0
-        xs, ys = series.setdefault(row["switch"], ([], []))
-        xs.append(t)
-        ys.append(int(row["active_flows"]))
-        total[t] = total.get(t, 0) + int(row["active_flows"])
-    times = sorted(total)
-    series["total"] = (times, [total[t] for t in times])
+        val = int(row["active_flows"])
+        per_round.setdefault(rnd, {})[sw] = (t, val)
+        switches_seen.add(sw)
+
+    if expected_switches is not None:
+        required = set(expected_switches)
+    elif set(SWITCHES).issubset(switches_seen):
+        required = set(SWITCHES)
+    else:
+        required = switches_seen
+
+    series = {}
+    total_xs, total_ys = [], []
+    for rnd in sorted(per_round):
+        sw_map = per_round[rnd]
+        for sw in sorted(sw_map):
+            t, val = sw_map[sw]
+            xs, ys = series.setdefault(sw, ([], []))
+            xs.append(t)
+            ys.append(val)
+        if required and required.issubset(sw_map.keys()):
+            round_t = sum(sw_map[sw][0] for sw in required) / float(len(required))
+            total_xs.append(round_t)
+            total_ys.append(sum(sw_map[sw][1] for sw in required))
+    if total_xs:
+        series["total"] = (total_xs, total_ys)
     return series
 
 
 def traffic_volume_series(port_rows, t0):
     """switch -> (times, kB received per second during each interval)."""
-    per_round = {}   # (switch, timestamp) -> bytes received in the interval
+    per_round = {}   # (switch, round_id) -> [timestamp, bytes_delta]
     for row in port_rows:
-        key = (row["switch"], float(row["timestamp"]))
-        per_round[key] = per_round.get(key, 0) + int(row["rx_bytes_delta"])
+        key = (row["switch"], int(row["round"]))
+        ts = float(row["timestamp"])
+        delta = int(row["rx_bytes_delta"])
+        if key not in per_round:
+            per_round[key] = [ts, delta]
+        else:
+            per_round[key][1] += delta
+
     series, last_time = {}, {}
-    for (switch, ts) in sorted(per_round, key=lambda k: k[1]):
+    for (switch, _rnd), (ts, rx_delta) in sorted(per_round.items(), key=lambda item: (item[0][1], item[1][0])):
         prev = last_time.get(switch)
         last_time[switch] = ts
         if prev is None:            # first round has no previous counters
             continue
+        dt = ts - prev
+        if dt <= 0:
+            continue
         xs, ys = series.setdefault(switch, ([], []))
         xs.append(ts - t0)
-        ys.append(per_round[(switch, ts)] / 1000.0 / (ts - prev))
+        ys.append(rx_delta / 1000.0 / dt)
     return series
 
 
@@ -272,12 +384,15 @@ def plot_results(results_dir):
     markers = event_markers(events, t0)
     charts = [
         ("active_flows", "Active OpenFlow flow entries over time",
-         "Active flow entries (excluding table-miss)", active_flow_series(flows, t0)),
+         "Active flow entries (excluding table-miss)", active_flow_series(flows, t0, expected_switches=SWITCHES)),
         ("traffic_volume", "Traffic volume over time",
          "Traffic received by switch (kB/s)", traffic_volume_series(ports, t0)),
     ]
     written = []
     for name, title, ylabel, series in charts:
+        if not series:
+            print("Skipping %s graph in %s: insufficient valid rounds" % (name, results_dir))
+            continue
         path = os.path.join(results_dir, name)
         written.append(draw_chart(path, title, "Time since monitoring started (s)",
                                   ylabel, series, markers))

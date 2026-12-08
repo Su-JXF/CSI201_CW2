@@ -75,7 +75,7 @@ def _drain(conn):
 def run_icmp(dst, rate, duration):
     interval = 1.0 / rate
     start = time.time()
-    out = subprocess.run(["ping", "-i", "%.3f" % interval, "-w", str(int(duration)), dst],
+    out = subprocess.run(["ping", "-i", "%.3f" % interval, "-w", str(max(1, int(round(duration)))), dst],
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          universal_newlines=True).stdout
     sent = re.search(r"(\d+) packets transmitted", out)
@@ -119,7 +119,8 @@ def run_flood(dst, port, rate, duration, hold=1.0):
     connected by then counts as an established connection."""
     open_socks = []                      # (socket, creation time)
     attempts = established = 0
-    start = time.time()
+    loop_start = time.time()
+    first_syn_time = None
 
     def close(sock):
         nonlocal established
@@ -132,12 +133,14 @@ def run_flood(dst, port, rate, duration, hold=1.0):
 
     while True:
         now = time.time()
-        if now - start >= duration:
+        if now - loop_start >= duration:
             break
-        due = int((now - start) * rate) + 1          # attempts that should exist by now
+        due = int((now - loop_start) * rate) + 1     # attempts that should exist by now
         while attempts < due:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.setblocking(False)
+            if first_syn_time is None:
+                first_syn_time = time.time()
             sock.connect_ex((dst, port))
             open_socks.append((sock, now))
             attempts += 1
@@ -146,7 +149,8 @@ def run_flood(dst, port, rate, duration, hold=1.0):
         time.sleep(min(0.005, 1.0 / rate))
     for sock, _ in open_socks:
         close(sock)
-    return report({"mode": "flood", "dst": dst, "port": port, "rate": rate, "start": start,
+    return report({"mode": "flood", "dst": dst, "port": port, "rate": rate,
+                   "start": first_syn_time if first_syn_time is not None else loop_start,
                    "end": time.time(), "attempts": attempts, "established": established})
 
 

@@ -83,10 +83,11 @@ def openflow_report(net):
 
 def controller_connected(switch_name):
     """True if the switch has an established OpenFlow connection to its controller."""
-    uuid = _run(["ovs-vsctl", "get", "bridge", switch_name, "controller"]).strip("[]")
-    if not uuid:
+    raw = _run(["ovs-vsctl", "get", "bridge", switch_name, "controller"]).strip("[] \t\n")
+    if not raw:
         return False
-    return _run(["ovs-vsctl", "get", "controller", uuid, "is_connected"]) == "true"
+    uuids = [u.strip() for u in raw.split(",") if u.strip()]
+    return any(_run(["ovs-vsctl", "get", "controller", u, "is_connected"]) == "true" for u in uuids)
 
 
 def _run(cmd):

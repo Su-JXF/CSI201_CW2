@@ -13,7 +13,7 @@
 
 ## Environment
 
-Module-provided Ubuntu VM (tested versions: Ubuntu 20.04, Python 3.8, Ryu 4.34, Mininet 2.2.2, Open vSwitch 2.13).
+Target environment: the module-provided Ubuntu VM with Python 3, Ryu, Mininet, and Open vSwitch. End-to-end verification of this revision in that VM is pending.
 No extra packages are needed. Graphs are PNG if `matplotlib` is installed, otherwise SVG (standard library only).
 
 Fig. 1 places the controller at `127.0.0.1:6633`, so Ryu is always started with `--ofp-tcp-listen-port 6633`.
@@ -22,7 +22,7 @@ Fig. 1 places the controller at `127.0.0.1:6633`, so Ryu is always started with 
 
 ```bash
 cd Codes
-sudo python3 experiment.py               # demonstration + 5 runs (about 7 minutes)
+sudo python3 experiment.py               # demonstration + 5 runs
 sudo python3 experiment.py --demo-only   # functional demonstration only
 sudo python3 experiment.py --runs-only   # 5 evaluation runs only
 ```
@@ -41,10 +41,11 @@ Options: `--threshold`, `--interval`, `--mitigation-timeout`, `--attack-rate`, `
 
 ## Run step by step (for screenshots)
 
-Terminal 1 – controller (Task 1 may use the basic learning switch instead: `ryu.app.simple_switch_13`):
+### Task 1 – Baseline deployment and full connectivity (basic learning switch)
+
+Terminal 1 – basic Ryu OpenFlow 1.3 learning switch (no Table 2 deny policy yet):
 ```bash
-cd Codes
-ryu-manager --ofp-tcp-listen-port 6633 controller.py
+ryu-manager --ofp-tcp-listen-port 6633 ryu.app.simple_switch_13
 ```
 Terminal 2 – network:
 ```bash
@@ -55,15 +56,28 @@ mininet> net
 mininet> dump
 mininet> pingall
 ```
-Terminal 3 – OpenFlow evidence:
+Terminal 3 – OpenFlow evidence for **every switch (s1, s2, s3)**:
 ```bash
-sudo ovs-vsctl get bridge s1 protocols          # ["OpenFlow13"]
-sudo ovs-vsctl get-controller s1                # tcp:127.0.0.1:6633
-sudo ovs-vsctl show                             # is_connected: true
-sudo ovs-ofctl -O OpenFlow13 dump-flows s3      # table-miss, policy DROP, forwarding rules
+for sw in s1 s2 s3; do
+  echo "=== $sw ==="
+  sudo ovs-vsctl get bridge $sw protocols          # ["OpenFlow13"]
+  sudo ovs-vsctl get-controller $sw                # tcp:127.0.0.1:6633
+  sudo ovs-ofctl -O OpenFlow13 dump-flows $sw      # table-miss + learned forwarding rules
+done
+sudo ovs-vsctl show                                # is_connected: true
 ```
-Task 2/3/4 in the Mininet CLI (host names are replaced by their IP addresses):
+
+### Tasks 2–4 – NetGuardian controller (policy, monitoring, IDS, mitigation, recovery)
+
+Terminal 1 – NetGuardian controller:
 ```bash
+cd Codes
+ryu-manager --ofp-tcp-listen-port 6633 controller.py
+```
+Terminal 2 – network & Mininet CLI tests (host names are replaced by their IP addresses):
+```bash
+cd Codes
+sudo python3 topology.py
 mininet> h1 ping -c 3 h7                        # allowed
 mininet> h6 ping -c 3 h7                        # blocked (Table 2)
 mininet> h6 ping -c 3 h1                        # allowed
@@ -73,7 +87,11 @@ mininet> h3 python3 traffic_generator.py tcp   --dst h7 --port 5001 --rate 20  -
 mininet> h8 python3 traffic_generator.py flood --dst h7 --port 5001 --rate 2   --duration 10   # no alert
 mininet> h8 python3 traffic_generator.py flood --dst h7 --port 5001 --rate 50  --duration 10   # alert + DROP
 ```
-Graphs from the CSV files: `python3 monitoring.py plot results`
+Terminal 3 – inspect flow tables during mitigation and **again after hard_timeout expires** (for `s1`, `s2`, `s3`):
+```bash
+for sw in s1 s2 s3; do sudo ovs-ofctl -O OpenFlow13 dump-flows $sw; done
+```
+Graphs from the recorded CSV files: `python3 monitoring.py plot results`
 
 ## Design summary
 
@@ -89,18 +107,18 @@ Graphs from the CSV files: `python3 monitoring.py plot results`
 **Forwarding rule match fields.** TCP: the five-tuple (src IP, dst IP, src port, dst port, TCP). Other IPv4 (ICMP): src/dst IP + protocol. Non-IP (ARP): in_port + Ethernet src/dst/type.
 Because TCP rules match the full five-tuple, the first packet (SYN) of every new TCP connection reaches the controller as a Packet_In.
 
-**Intrusion detection.** A new flow is a TCP SYN (without ACK) whose five-tuple was not seen recently (the same SYN reported by several switches counts once).
-At the end of each monitoring interval (one round of flow/port statistics, default 2 s):
-`rate = new flows of the source in the interval / interval length` (new flows/s), compared with the threshold (default 10 new flows/s).
-`rate > threshold` → security alert (timestamp, source host/IP, rate, threshold) in the controller log and `security_events.csv`.
+**Intrusion detection.** A new flow is a TCP SYN (without ACK) deduplicated within the current monitoring interval (with a 0.5 s cross-switch boundary grace so the same SYN crossing `s1–s3` counts once).
+At each round boundary, `monitoring.py` freezes the `Packet_In` window, correlates OpenFlow flow/port statistics replies by `(dpid, xid)`, and invokes `controller.py` once that round's flow statistics arrive. `controller.py` cross-checks each SYN-initiating source against the same round's OpenFlow TCP flow-table snapshot (excluding pre-existing entries from earlier intervals, ignoring reverse server SYN-ACK forwarding entries so `h7` is never misclassified, and retaining `Packet_In`-only SYN attempts), computes:
+`rate = new flows of the source in the interval / monotonic interval length` (new flows/s), and compares it with the threshold (default 10 new flows/s).
+`rate > threshold` → security alert (timestamp, source host/IP, rate, threshold, same-round active flow counts) in the controller log and `security_events.csv`.
 
-**Mitigation and recovery.** The DROP rule is sent to every switch, followed by an OpenFlow barrier request; when every switch has answered, the rule is in place and the mitigation response time is logged.
-Only the attacker → attacked host traffic is dropped, so other hosts still reach h7. The rule has a hard timeout; when the switches report its removal (FLOW_REMOVED), the source is logged as restored.
+**Mitigation and recovery.** The DROP rule (`priority=200`, `hard_timeout=30 s`, `OFPFF_SEND_FLOW_REM`) is sent to every switch, followed by an OpenFlow barrier request tracked by `(dpid, xid)` alongside `EventOFPErrorMsg` error monitoring; when every switch confirms without FlowMod error, the rule is logged as installed and mitigation response time (`time.monotonic()`) is recorded.
+Only the attacker → attacked host traffic is dropped, so legitimate hosts still reach h7. When switches report `OFPFlowRemoved` with `OFPRR_HARD_TIMEOUT`, the source is logged as restored (`MITIGATION_EXPIRED`).
 
 **Parameters (`netguardian_config.py`, or environment variables `NG_MONITOR_INTERVAL`, `NG_THRESHOLD`, `NG_MITIGATION_TIMEOUT`, `NG_OUTPUT_DIR`).**
 Normal clients open about one connection at a time (< 1 new flow/s); the low-rate h8 test uses 2 new flows/s and the high-rate test 50 new flows/s.
 A threshold of 10 new flows/s lies well between them. A 2 s interval smooths short bursts while keeping detection time around 1–2 intervals.
 
-**Metrics (`experiment.py`).** Average RTT: 20 pings h1 → h7 after a 2-ping warm-up, with normal TCP traffic h3 → h7 running.
-Active flows: highest total of non-table-miss entries on s1–s3 in one monitoring interval.
-Detection time: first SYN of the h8 traffic → ALERT timestamp. Mitigation response time: ALERT → DROP rule confirmed by every switch (barrier reply).
+**Metrics (`experiment.py`).** Each evaluation run executes the full sequence (normal RTT → high-rate attack → detection → mitigation verification → timeout recovery + flow-table verification). Average RTT: 20 pings h1 → h7 after a 2-ping warm-up, with normal TCP traffic h3 → h7 running.
+Active flows: peak total of non-table-miss entries across complete monitoring rounds containing all three switches (`s1–s3`).
+Detection time: timestamp recorded immediately before the first `connect_ex` SYN in `traffic_generator.py` → `ALERT` timestamp. Mitigation response time: `ALERT` → DROP rule confirmed on every switch (`BarrierReply`, monotonic clock). Final averages are computed only when all 5 runs are complete and valid. The IDS skips windows without flow-statistics replies from all three switches. Low-rate verification requires at least one established connection and no corresponding alert. Existing result directories are preserved. Use a fresh `--out` path for a repeat run.
