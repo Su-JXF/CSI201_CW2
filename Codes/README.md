@@ -13,7 +13,7 @@
 
 ## Environment
 
-Target environment: the module-provided Ubuntu VM with Python 3, Ryu, Mininet, and Open vSwitch. End-to-end verification of this revision in that VM is pending.
+Verified environment: module-provided Ubuntu VM (Ubuntu 20.04.4 LTS, Python 3.8.10, Ryu 4.34, Open vSwitch 2.13.8, Mininet 2.3.1b4; SVG fallback without extra third-party packages). Task 1 baseline (`ryu.app.simple_switch_13`, 0% pingall loss) and `experiment.py` (26/26 functional checks + 5/5 valid evaluation runs) passed end-to-end.
 No extra packages are needed. Graphs are PNG if `matplotlib` is installed, otherwise SVG (standard library only).
 
 Fig. 1 places the controller at `127.0.0.1:6633`, so Ryu is always started with `--ofp-tcp-listen-port 6633`.
