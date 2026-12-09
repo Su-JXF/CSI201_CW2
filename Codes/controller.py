@@ -58,10 +58,8 @@ EVENT_FIELDS = ["timestamp", "event", "src_host", "src_ip", "dst_ips", "new_flow
                 "interval_s", "rate_fps", "threshold_fps", "active_flow_entries",
                 "response_ms", "detail"]
 
-# Short grace window (monotonic seconds) so a single SYN traversing s1-s2-s3
-# across an interval boundary is not counted in two consecutive intervals.
-# Within an interval, new TCP five-tuples are deduplicated in self.new_flows
-# and cross-checked against the same round's OpenFlow flow-table snapshot.
+# One SYN can reach the controller from s1, s2 and s3. If those copies arrive on
+# both sides of an interval boundary, ignore the later copies for this long (s).
 SYN_BOUNDARY_DEDUP = 0.5
 
 
@@ -238,7 +236,7 @@ class NetGuardianController(app_manager.RyuApp):
         bucket.add(five_tuple)
 
     def freeze_interval(self, round_id, _round_time, round_mono):
-        """Freeze the Packet_In window at the exact moment round `round_id` polls switches."""
+        """Close the current counting window when the monitor starts round `round_id`."""
         interval = round_mono - self.last_eval_mono
         self.last_eval_mono = round_mono
         frozen, self.new_flows = self.new_flows, {}
@@ -294,11 +292,9 @@ class NetGuardianController(app_manager.RyuApp):
         pre_existing, recent_installed = self._extract_tcp_flow_stats(flow_snapshot, interval)
         total_active = self.monitor.active_flow_count(flow_snapshot)
 
-        # Only evaluate sources that actually initiated TCP SYN attempts (so server
-        # SYN-ACK return rules installed for h7 -> h8 are never misclassified as
-        # new-flow creation by h7). Use the same-round OpenFlow snapshot to exclude
-        # five-tuples already present in switch flow tables before this interval,
-        # while retaining Packet_In-only SYN attempts that have not produced rules.
+        # Count only hosts that sent SYNs, so h7's SYN-ACK replies are not counted
+        # as new flows. Five-tuples that were already in a flow table before this
+        # interval are not new.
         for src_ip, pkt_tuples in sorted(packet_in_flows.items()):
             confirmed_new = pkt_tuples - pre_existing
             if not confirmed_new:

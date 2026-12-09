@@ -75,7 +75,7 @@ and the design details.
 
 ## Output
 
-`experiment.py` writes everything to `Codes/results/`: `verification.txt` (PASS/FAIL per requirement),
+Each `experiment.py` execution writes to its own time-stamped folder, `Codes/results/<MMDD-HHMM>/`: `verification.txt` (PASS/FAIL per requirement),
 the controller log, flow-table dumps, `flow_stats.csv`, `port_stats.csv`, `security_events.csv`,
 the two graphs (`active_flows`, `traffic_volume`) and `performance_results.csv/.md`
 (four metrics for each of the five runs, with average and standard deviation).

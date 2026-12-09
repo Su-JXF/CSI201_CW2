@@ -497,7 +497,7 @@ def run_once(args, run_id):
         result["detection_time_s"] = detection_time_s
         result["mitigation_response_ms"] = mitigation_response_ms
 
-        # Recovery stage (Lab 11): wait for hard_timeout expiry and confirm rule removal + connectivity.
+        # Recovery: wait for the hard timeout, then check the DROP rule is gone and h8 reaches h7 again.
         expired = s.wait_event("MITIGATION_EXPIRED", float(installed["timestamp"]),
                                args.mitigation_timeout + 15, src_ip=h8_ip, dst_ip=h7_ip)
         if expired is None:
@@ -647,7 +647,8 @@ def main():
     parser.add_argument("--low-rate", type=float, default=2, help="h8 low-rate new connections/s")
     parser.add_argument("--attack-duration", type=float, default=10, help="h8 traffic duration (s)")
     parser.add_argument("--rtt-count", type=int, default=20, help="pings for the RTT measurement")
-    parser.add_argument("--out", default=os.path.join(CODE_DIR, "results"), help="results directory")
+    parser.add_argument("--out", default=None,
+                        help="results directory (default: results/<MMDD-HHMMSS>)")
     parser.add_argument("--ryu-manager", default="ryu-manager", help="ryu-manager command")
     args = parser.parse_args()
 
@@ -655,6 +656,12 @@ def main():
         sys.exit("Mininet needs root: sudo python3 experiment.py")
     if not args.demo_only and args.runs != 5:
         parser.error("Coursework II performance evaluation requires exactly five runs")
+    if args.out is None:   # one folder per execution, e.g. results/1209-1530
+        stamp = time.strftime("%m%d-%H%M")
+        args.out = os.path.join(CODE_DIR, "results", stamp)
+        if os.path.lexists(args.out):
+            args.out = os.path.join(CODE_DIR, "results", time.strftime("%m%d-%H%M%S"))
+    print("Results directory: %s" % args.out, flush=True)
     os.makedirs(args.out, exist_ok=True)
     planned = ([] if args.runs_only else ["demo"]) + (
         [] if args.demo_only else ["run_%d" % i for i in range(1, 6)]
