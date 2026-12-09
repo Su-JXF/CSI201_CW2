@@ -27,17 +27,19 @@ sudo python3 experiment.py --demo-only   # functional demonstration only
 sudo python3 experiment.py --runs-only   # 5 evaluation runs only
 ```
 
-`experiment.py` starts and stops Ryu and Mininet itself (do not start them separately). Results:
+`experiment.py` starts and stops Ryu and Mininet itself (do not start them separately).
+Each execution writes to its own folder named after the start time, `results/<MMDD-HHMM>/`
+(e.g. `results/1209-1530/`; seconds are added if that folder already exists), so earlier results are never overwritten:
 
 ```
-results/demo/                 verification.txt (PASS/FAIL per requirement), controller.log,
-                              evidence_flow_tables.txt, evidence_pings.txt, flow_stats.csv,
-                              port_stats.csv, security_events.csv, active_flows.png, traffic_volume.png
-results/run_1 ... run_5/      the same files for each evaluation run
-results/performance_results.csv / .md   four metrics per run + average + standard deviation
+results/<MMDD-HHMM>/demo/            verification.txt (PASS/FAIL per requirement), controller.log,
+                                     evidence_flow_tables.txt, evidence_pings.txt, flow_stats.csv,
+                                     port_stats.csv, security_events.csv, active_flows.png, traffic_volume.png
+results/<MMDD-HHMM>/run_1 ... run_5/ the same files for each evaluation run
+results/<MMDD-HHMM>/performance_results.csv / .md   four metrics per run + average + standard deviation
 ```
 
-Options: `--threshold`, `--interval`, `--mitigation-timeout`, `--attack-rate`, `--low-rate`, `--attack-duration`, `--runs` (see `-h`).
+Options: `--out` (choose the folder yourself), `--threshold`, `--interval`, `--mitigation-timeout`, `--attack-rate`, `--low-rate`, `--attack-duration`, `--runs` (see `-h`).
 
 ## Run step by step (for screenshots)
 
@@ -91,7 +93,7 @@ Terminal 3 – inspect flow tables during mitigation and **again after hard_time
 ```bash
 for sw in s1 s2 s3; do sudo ovs-ofctl -O OpenFlow13 dump-flows $sw; done
 ```
-Graphs from the recorded CSV files: `python3 monitoring.py plot results`
+Graphs from the recorded CSV files: `python3 monitoring.py plot results` (or any results folder, e.g. `results/1209-1530/demo`)
 
 ## Design summary
 

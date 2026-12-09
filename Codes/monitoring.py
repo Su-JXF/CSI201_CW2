@@ -180,7 +180,7 @@ if app_manager is not None:
                 round_time = time.time()
                 round_mono = time.monotonic()
 
-                # Freeze Packet_In windows at the exact round boundary before querying switches.
+                # Controller closes its SYN counting window
                 for _on_complete, on_start in self._listeners:
                     if on_start is not None:
                         try:

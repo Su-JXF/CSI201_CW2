@@ -295,7 +295,7 @@ def run_demo(args):
             for dst in sorted(HOSTS):
                 if src != dst and not s.ping(src, dst)[0]:
                     failed.append("%s->%s" % (src, dst))
-        # h6 -> h7 is denied; h7 -> h6 echo replies travel h6 -> h7, so they are denied too.
+        # h6 <-> h7 fails: the policy drops h6 -> h7, which also covers h7's replies
         checks.add("Task 5", "all host pairs reachable except the denied h6<->h7",
                    sorted(failed) == ["h6->h7", "h7->h6"], "unreachable: %s" % ", ".join(failed))
 
@@ -322,8 +322,7 @@ def run_demo(args):
 
         print("  waiting for dynamic rules (idle_timeout=%ds) to expire ..." % IDLE_TIMEOUT, flush=True)
         time.sleep(IDLE_TIMEOUT + 2)
-        # Linux neighbor discovery may send a unicast ARP probe ~5s after the last ping,
-        # installing a brief arp entry with idle_timeout=5; poll until all dynamic rules expire.
+        # Linux may send an ARP probe ~5 s after the last ping, so wait until all rules expire
         wait_until(lambda: forwarding_rules_expired(s.flows_by_switch())[0], IDLE_TIMEOUT + 10, None)
         after_idle = s.flows_by_switch()
         s.save("evidence_flow_tables.txt", "### After idle timeout (%s)\n%s"
@@ -445,7 +444,7 @@ def run_once(args, run_id):
     os.makedirs(s.out_dir)
     try:
         s.start()
-        # Normal operation: background TCP traffic h3 -> h7, RTT measured h1 -> h7.
+        # Normal traffic h3 -> h7 in the background, RTT measured h1 -> h7
         normal = traffic.start_on_host(s.host("h3"), "tcp", dst=h7_ip, port=SERVER_TCP_PORT,
                                        rate=10, duration=args.attack_duration + args.mitigation_timeout + 5)
         s.background.append(normal)
@@ -456,7 +455,7 @@ def run_once(args, run_id):
             raise RuntimeError("valid baseline RTT measurement failed")
         result["avg_rtt_ms"] = rtt
 
-        # Security experiment: high-rate TCP traffic h8 -> h7.
+        # Attack: high-rate TCP from h8 to h7
         attack_start = round(time.time(), 3)
         attack = traffic.start_on_host(s.host("h8"), "flood", dst=h7_ip, port=SERVER_TCP_PORT,
                                        rate=args.attack_rate, duration=args.attack_duration)
@@ -497,7 +496,7 @@ def run_once(args, run_id):
         result["detection_time_s"] = detection_time_s
         result["mitigation_response_ms"] = mitigation_response_ms
 
-        # Recovery stage (Lab 11): wait for hard_timeout expiry and confirm rule removal + connectivity.
+        # Recovery
         expired = s.wait_event("MITIGATION_EXPIRED", float(installed["timestamp"]),
                                args.mitigation_timeout + 15, src_ip=h8_ip, dst_ip=h7_ip)
         if expired is None:
@@ -647,7 +646,8 @@ def main():
     parser.add_argument("--low-rate", type=float, default=2, help="h8 low-rate new connections/s")
     parser.add_argument("--attack-duration", type=float, default=10, help="h8 traffic duration (s)")
     parser.add_argument("--rtt-count", type=int, default=20, help="pings for the RTT measurement")
-    parser.add_argument("--out", default=os.path.join(CODE_DIR, "results"), help="results directory")
+    parser.add_argument("--out", default=None,
+                        help="results directory (default: results/<MMDD-HHMMSS>)")
     parser.add_argument("--ryu-manager", default="ryu-manager", help="ryu-manager command")
     args = parser.parse_args()
 
@@ -655,6 +655,12 @@ def main():
         sys.exit("Mininet needs root: sudo python3 experiment.py")
     if not args.demo_only and args.runs != 5:
         parser.error("Coursework II performance evaluation requires exactly five runs")
+    if args.out is None:   # one folder per execution, e.g. results/1209-1530
+        stamp = time.strftime("%m%d-%H%M")
+        args.out = os.path.join(CODE_DIR, "results", stamp)
+        if os.path.lexists(args.out):
+            args.out = os.path.join(CODE_DIR, "results", time.strftime("%m%d-%H%M%S"))
+    print("Results directory: %s" % args.out, flush=True)
     os.makedirs(args.out, exist_ok=True)
     planned = ([] if args.runs_only else ["demo"]) + (
         [] if args.demo_only else ["run_%d" % i for i in range(1, 6)]
