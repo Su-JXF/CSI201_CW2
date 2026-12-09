@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NetGuardian</title>
+<meta name="claude:search" content="A 24-step animated slide deck that supports a ten-minute coursework video about an SDN network. One camera flies through a 3D paper model of hosts, three switches, their flow tables and a controller, while captions and small cards explain forwarding, access control, monitoring, intrusion detection and mitigation. Keyboard driven, with speaker notes and a scene overview.">
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;1,6..72,400;1,6..72,500&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<style>
+/* One paper model of the network, one camera flying through it.
+   WebGL draws the model; a 2D canvas on top draws headlines, captions and pinned labels. */
+:root{--paper:#F0EEE6;--ink:#1F1E1C;--navy:#33465C;--amber:#D97757;
+  --ui-bg:rgba(255,255,255,.86);--ui-fg:#2B3F52;
+  --serif:"Newsreader","Times New Roman",serif;--mono:"IBM Plex Mono",ui-monospace,Menlo,Consolas,monospace;--sans:"IBM Plex Sans","Helvetica Neue",Arial,sans-serif;
+  color-scheme:light}
+html,body{height:100%;margin:0}
+body{background:var(--paper);overflow:hidden;font-family:var(--sans);color:var(--ui-fg)}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+#ov{pointer-events:none}
+#gl{cursor:pointer}
+body.clean #gl{cursor:none}
+#hud{position:fixed;left:max(16px,env(safe-area-inset-left,0px));right:max(16px,env(safe-area-inset-right,0px));bottom:max(14px,env(safe-area-inset-bottom,0px));
+  display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;font-family:var(--mono);font-size:12px;pointer-events:none;transition:opacity .3s}
+#hud .l,#hud .r{display:flex;gap:8px;align-items:center;pointer-events:auto;flex-wrap:wrap}
+#hud .pill{background:var(--ui-bg);padding:6px 10px;border-radius:3px;letter-spacing:.04em;white-space:nowrap}
+#hud button{font:inherit;color:var(--ui-fg);background:var(--ui-bg);border:1px solid rgba(49,85,119,.3);padding:6px 10px;border-radius:3px;cursor:pointer}
+#hud button:hover{border-color:var(--navy)}
+#hud button:focus-visible,#over button:focus-visible{outline:2px solid var(--amber);outline-offset:2px}
+#dots{display:inline-flex;gap:5px;vertical-align:middle}
+#dots i{width:7px;height:7px;border-radius:50%;background:rgba(49,85,119,.2);display:block}
+#dots i.on{background:var(--amber)}
+body.clean #hud{opacity:0}
+body.clean #hud *{pointer-events:none}
+#notes{position:fixed;left:0;right:0;top:0;background:rgba(13,23,34,.94);color:#DCE6EF;border-bottom:1px solid var(--navy);
+  padding:calc(14px + env(safe-area-inset-top,0px)) max(16px,env(safe-area-inset-right,0px)) 14px max(16px,env(safe-area-inset-left,0px));
+  font-size:16px;line-height:1.55;max-height:40vh;overflow:auto}
+#notes .m{font-family:var(--mono);font-size:12px;color:#7FB2E5;letter-spacing:.08em;margin-bottom:6px}
+#notes .c{font-family:var(--mono);font-size:12px;color:#F2A93B;margin-top:6px}
+#notes p{margin:0;max-width:70em}
+#over{position:fixed;inset:0;background:rgba(13,23,34,.96);color:#DCE6EF;overflow:auto;
+  padding:calc(36px + env(safe-area-inset-top,0px)) max(16px,env(safe-area-inset-right,0px)) 36px max(16px,env(safe-area-inset-left,0px))}
+#over .g{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px;max-width:1300px;margin:0 auto}
+#over button{text-align:left;background:#132332;border:1px solid #2A4560;color:#DCE6EF;padding:14px;cursor:pointer;display:flex;flex-direction:column;gap:6px;font:inherit}
+#over button[aria-current=true]{border-color:#F2A93B}
+#over .n{font-family:var(--mono);font-size:11px;color:#7FB2E5;letter-spacing:.08em}
+#over .t{font-family:var(--serif);font-size:22px;line-height:1.15}
+#help{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);background:#132332;color:#DCE6EF;border:1px solid var(--navy);padding:22px 26px;
+  width:min(420px,calc(100vw - 32px));box-sizing:border-box;font-size:14px;line-height:2}
+#help kbd{font-family:var(--mono);border:1px solid #2A4560;padding:0 6px;margin-right:8px;border-radius:2px}
+#err{position:fixed;left:16px;right:16px;top:16px;font-family:var(--mono);font-size:13px;color:#A8301C}
+</style>
+<script type="importmap">{"imports":{"three":"./three.module.min.js"}}</script>
+</head>
+<body>
+<canvas id="gl" aria-label="Animated model of the NetGuardian network"></canvas>
+<canvas id="ov"></canvas>
+<div id="hud">
+  <div class="l"><span class="pill" id="who"></span><span class="pill"><span id="dots"></span></span></div>
+  <div class="r">
+    <span class="pill" id="num"></span>
+    <button type="button" id="bN">Notes</button>
+    <button type="button" id="bO">Scenes</button>
+    <button type="button" id="bH" title="Hide controls for recording">Record</button>
+    <button type="button" id="bQ">?</button>
+  </div>
+</div>
+<div id="notes" hidden></div>
+<div id="over" hidden><div class="g" id="og"></div></div>
+<div id="help" hidden>
+  <div><kbd>→</kbd><kbd>Space</kbd><kbd>click</kbd>next step</div>
+  <div><kbd>←</kbd>back one step</div>
+  <div><kbd>H</kbd>hide controls for screen recording</div>
+  <div><kbd>N</kbd>script lines for this step</div>
+  <div><kbd>O</kbd>all steps · <kbd>F</kbd>fullscreen</div>
+  <div><kbd>R</kbd>replay this step</div>
+</div>
+<div id="err" hidden></div>
+<script type="module" src="./deck.js"></script>
+</body>
+</html>
