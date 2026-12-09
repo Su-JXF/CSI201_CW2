@@ -180,7 +180,7 @@ if app_manager is not None:
                 round_time = time.time()
                 round_mono = time.monotonic()
 
-                # Let the controller close its Packet_In counting window before the requests go out.
+                # Controller closes its SYN counting window
                 for _on_complete, on_start in self._listeners:
                     if on_start is not None:
                         try:

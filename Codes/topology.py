@@ -60,9 +60,7 @@ def start_network(net):
     net.build()
     net.start()
     for host in net.hosts:
-        # Table 1 only uses IPv4. Disabling IPv6 stops the hosts' automatic
-        # IPv6 neighbour/router messages, so flow tables and statistics only
-        # contain the traffic we generate.
+        # IPv4 only: turn IPv6 off so its background messages stay out of the flow tables
         host.cmd("sysctl -w net.ipv6.conf.all.disable_ipv6=1 >/dev/null")
         host.cmd("sysctl -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null")
 

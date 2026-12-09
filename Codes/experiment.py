@@ -295,7 +295,7 @@ def run_demo(args):
             for dst in sorted(HOSTS):
                 if src != dst and not s.ping(src, dst)[0]:
                     failed.append("%s->%s" % (src, dst))
-        # h6 -> h7 is denied; h7 -> h6 echo replies travel h6 -> h7, so they are denied too.
+        # h6 <-> h7 fails: the policy drops h6 -> h7, which also covers h7's replies
         checks.add("Task 5", "all host pairs reachable except the denied h6<->h7",
                    sorted(failed) == ["h6->h7", "h7->h6"], "unreachable: %s" % ", ".join(failed))
 
@@ -322,8 +322,7 @@ def run_demo(args):
 
         print("  waiting for dynamic rules (idle_timeout=%ds) to expire ..." % IDLE_TIMEOUT, flush=True)
         time.sleep(IDLE_TIMEOUT + 2)
-        # Linux neighbor discovery may send a unicast ARP probe ~5s after the last ping,
-        # installing a brief arp entry with idle_timeout=5; poll until all dynamic rules expire.
+        # Linux may send an ARP probe ~5 s after the last ping, so wait until all rules expire
         wait_until(lambda: forwarding_rules_expired(s.flows_by_switch())[0], IDLE_TIMEOUT + 10, None)
         after_idle = s.flows_by_switch()
         s.save("evidence_flow_tables.txt", "### After idle timeout (%s)\n%s"
@@ -445,7 +444,7 @@ def run_once(args, run_id):
     os.makedirs(s.out_dir)
     try:
         s.start()
-        # Normal operation: background TCP traffic h3 -> h7, RTT measured h1 -> h7.
+        # Normal traffic h3 -> h7 in the background, RTT measured h1 -> h7
         normal = traffic.start_on_host(s.host("h3"), "tcp", dst=h7_ip, port=SERVER_TCP_PORT,
                                        rate=10, duration=args.attack_duration + args.mitigation_timeout + 5)
         s.background.append(normal)
@@ -456,7 +455,7 @@ def run_once(args, run_id):
             raise RuntimeError("valid baseline RTT measurement failed")
         result["avg_rtt_ms"] = rtt
 
-        # Security experiment: high-rate TCP traffic h8 -> h7.
+        # Attack: high-rate TCP from h8 to h7
         attack_start = round(time.time(), 3)
         attack = traffic.start_on_host(s.host("h8"), "flood", dst=h7_ip, port=SERVER_TCP_PORT,
                                        rate=args.attack_rate, duration=args.attack_duration)
@@ -497,7 +496,7 @@ def run_once(args, run_id):
         result["detection_time_s"] = detection_time_s
         result["mitigation_response_ms"] = mitigation_response_ms
 
-        # Recovery: wait for the hard timeout, then check the DROP rule is gone and h8 reaches h7 again.
+        # Recovery
         expired = s.wait_event("MITIGATION_EXPIRED", float(installed["timestamp"]),
                                args.mitigation_timeout + 15, src_ip=h8_ip, dst_ip=h7_ip)
         if expired is None:

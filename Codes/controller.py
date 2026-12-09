@@ -58,8 +58,7 @@ EVENT_FIELDS = ["timestamp", "event", "src_host", "src_ip", "dst_ips", "new_flow
                 "interval_s", "rate_fps", "threshold_fps", "active_flow_entries",
                 "response_ms", "detail"]
 
-# One SYN can reach the controller from s1, s2 and s3. If those copies arrive on
-# both sides of an interval boundary, ignore the later copies for this long (s).
+# The same SYN can be reported by s1, s2 and s3; ignore repeats within this many seconds
 SYN_BOUNDARY_DEDUP = 0.5
 
 
@@ -87,7 +86,7 @@ class NetGuardianController(app_manager.RyuApp):
         self.mac_to_port = {}          # dpid -> {MAC address: port}
         self.denied_pairs = set(DENIED_PAIRS)
 
-        # Intrusion detection state (uses time.monotonic() for elapsed intervals)
+        # Intrusion detection state
         self.monitor = kwargs["monitor"]
         self.monitor.add_listener(self.evaluate_interval, on_start=self.freeze_interval)
         self.recent_syns = {}          # five-tuple -> monotonic time last observed
@@ -139,13 +138,12 @@ class NetGuardianController(app_manager.RyuApp):
         ofp, parser = dp.ofproto, dp.ofproto_parser
         self.mac_to_port.setdefault(dp.id, {})
 
-        # Table-miss: match everything, send the whole packet to the controller.
-        # It never times out.
+        # Table-miss: send unmatched packets to the controller, never times out
         self.add_flow(dp, PRIORITY_TABLE_MISS, parser.OFPMatch(),
                       [parser.OFPActionOutput(ofp.OFPP_CONTROLLER, ofp.OFPCML_NO_BUFFER)],
                       cookie=COOKIE_TABLE_MISS)
 
-        # Table 2: Guest (h6) -> Enterprise Server (h7) is denied for all IPv4 traffic.
+        # Table 2: drop Guest (h6) -> Enterprise Server (h7)
         for src_ip, dst_ip in sorted(self.denied_pairs):
             match = parser.OFPMatch(eth_type=ether_types.ETH_TYPE_IP,
                                     ipv4_src=src_ip, ipv4_dst=dst_ip)
@@ -170,7 +168,7 @@ class NetGuardianController(app_manager.RyuApp):
         if eth is None or eth.ethertype == ether_types.ETH_TYPE_LLDP:
             return
 
-        # 1) Layer-2 learning: the source MAC is reachable through in_port.
+        # 1) Learn the source MAC
         table = self.mac_to_port.setdefault(dp.id, {})
         if table.get(eth.src) != in_port:
             table[eth.src] = in_port
@@ -190,7 +188,7 @@ class NetGuardianController(app_manager.RyuApp):
             if seg is not None:
                 self.observe_tcp(ip, seg)
 
-        # 3) Forwarding: known destination -> its port + flow rule; else flood.
+        # 3) Forward to the known port and install a rule, otherwise flood
         out_port = table.get(eth.dst, ofp.OFPP_FLOOD)
         actions = [parser.OFPActionOutput(out_port)]
         if out_port != ofp.OFPP_FLOOD:
@@ -292,9 +290,7 @@ class NetGuardianController(app_manager.RyuApp):
         pre_existing, recent_installed = self._extract_tcp_flow_stats(flow_snapshot, interval)
         total_active = self.monitor.active_flow_count(flow_snapshot)
 
-        # Count only hosts that sent SYNs, so h7's SYN-ACK replies are not counted
-        # as new flows. Five-tuples that were already in a flow table before this
-        # interval are not new.
+        # Only SYN senders count, and flows already in a flow table are not new
         for src_ip, pkt_tuples in sorted(packet_in_flows.items()):
             confirmed_new = pkt_tuples - pre_existing
             if not confirmed_new:
@@ -375,7 +371,7 @@ class NetGuardianController(app_manager.RyuApp):
     def _finish_barrier_check(self, mitigation):
         if mitigation.waiting_barrier or mitigation.installed:
             return
-        # Clear remaining tracked FlowMod XIDs for this source once all barriers returned.
+        # All barriers returned, drop the tracked FlowMod ids
         for key, (sip, _dip) in list(self.mitigation_flow_xids.items()):
             if sip == mitigation.src_ip:
                 self.mitigation_flow_xids.pop(key, None)
